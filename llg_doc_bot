@@ -1,0 +1,261 @@
+# Updated RAG pipeline with a reinforcement-like retry loop for deeper, better answers
+
+import os
+import logging
+from typing import Literal
+from langchain_community.document_loaders import PyPDFDirectoryLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+from langchain_ollama import OllamaEmbeddings, OllamaLLM
+from langchain_community.vectorstores import FAISS
+from langchain.chains import RetrievalQA
+from langchain.prompts import PromptTemplate
+from langchain.callbacks.base import BaseCallbackHandler
+from colorama import init, Fore
+from langchain_community.document_loaders import UnstructuredPDFLoader
+import posthog
+import json
+from datetime import datetime
+
+# === Disable telemetry
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+os.environ["LANGCHAIN_API_KEY"] = ""
+posthog.capture = lambda *args, **kwargs: None
+
+# === Logging
+logging.basicConfig(
+    filename='rag_pipeline.log',
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s %(message)s'
+)
+logger = logging.getLogger(__name__)
+init(autoreset=True)
+
+# === Constants
+PDF_FOLDER = "docs"
+FAISS_DB_DIR = "faiss_index"
+EMBED_MODEL = "nomic-embed-text"
+LLM_MODEL = "llama3:8b"
+CHUNK_SIZE = 600
+CHUNK_OVERLAP = 200
+REWARD_THRESHOLD = 7  # loop until score exceeds this value or max tries
+MAX_RETRIES = 3
+
+# === Prompts
+question_prompt = PromptTemplate(
+    input_variables=["context_str", "question"],
+    template="""You are a senior data engineer architect on a legacy-to-modern migration project working.
+    
+Context:
+{context_str}
+
+Question:
+{question}
+
+Do a full blown analysis and answer with clear and descriptive reasoning and code examples when helpful.
+"""
+)
+
+refine_prompt = PromptTemplate(
+    input_variables=["existing_answer", "context_str", "question"],
+    template="""
+Refine the existing answer using the additional context below.
+
+Question:
+{question}
+
+Existing Answer:
+{existing_answer}
+
+Additional Context:
+{context_str}
+"""
+)
+
+critique_prompt = PromptTemplate(
+    input_variables=["answer"],
+    template="""
+Critically review this answer for quality, completeness, clarity, and logic:
+{answer}
+
+What's missing? What should be improved?
+"""
+)
+
+reflection_prompt = PromptTemplate(
+    input_variables=["answer"],
+    template="""
+Is this reasoning sound, complete, and clear enough for another engineer?
+{answer}
+"""
+)
+
+reward_prompt = PromptTemplate(
+    input_variables=["question", "answer"],
+    template="""
+Evaluate the answer from 0 to 10 for relevance, clarity, and usefulness for a data migration engineer.
+
+ONLY return a single integer number (0–10). Do NOT explain.
+
+Question:
+{question}
+
+Answer:
+{answer}
+
+Score:"""
+)
+
+
+import json
+from datetime import datetime
+
+def log_interaction_jsonl(question, answer, critique, reflection, score, path="feedback_log.jsonl"):
+    log_data = {
+        "question": question,
+        "answer": answer,
+        "critique": critique,
+        "reflection": reflection,
+        "score": score,
+        "timestamp": datetime.now().isoformat()
+    }
+    with open(path, "a") as f:
+        f.write(json.dumps(log_data) + "\n")
+
+
+class StreamHandler(BaseCallbackHandler):
+    def on_llm_new_token(self, token: str, **kwargs):
+        print(token, end='', flush=True)
+
+def get_chain_type(chain_type: Literal['refine', 'map_reduce', 'stuff'], llm, retriever):
+    common_args = {"llm": llm, "retriever": retriever, "return_source_documents": True}
+    if chain_type == 'refine':
+        return RetrievalQA.from_chain_type(
+            chain_type='refine',
+            chain_type_kwargs={
+                'question_prompt': question_prompt,
+                'refine_prompt': refine_prompt,
+                'document_variable_name': 'context_str'
+            },
+            **common_args
+        )
+    elif chain_type == 'map_reduce':
+        return RetrievalQA.from_chain_type(
+            chain_type='map_reduce',
+            chain_type_kwargs={'question_prompt': question_prompt, 'document_variable_name': 'context_str'},
+            **common_args
+        )
+    else:
+        return RetrievalQA.from_chain_type(
+            chain_type='stuff',
+            chain_type_kwargs={'prompt': question_prompt, 'document_variable_name': 'context_str'},
+            **common_args
+        )
+
+def calculate_chunk_ids(chunks):
+    last_page_id = None
+    current_chunk_index = 0
+    for chunk in chunks:
+        source = chunk.metadata.get("source")
+        page = chunk.metadata.get("page")
+        current_page_id = f"{source}:{page}"
+        if current_page_id == last_page_id:
+            current_chunk_index += 1
+        else:
+            current_chunk_index = 0
+        chunk.metadata["id"] = f"{current_page_id}:{current_chunk_index}"
+        last_page_id = current_page_id
+    return chunks
+
+def log_interaction(question, answer, critique, reflection, score):
+    record = {
+        "timestamp": datetime.now().isoformat(),
+        "question": question,
+        "answer": answer,
+        "critique": critique,
+        "reflection": reflection,
+        "score": score
+    }
+    with open("qa_feedback.jsonl", "a") as f:
+        f.write(json.dumps(record) + "\n")
+
+# === Vectorstore
+embedding = OllamaEmbeddings(model=EMBED_MODEL)
+if os.path.exists(os.path.join(FAISS_DB_DIR, 'index.faiss')):
+    vectorstore = FAISS.load_local(FAISS_DB_DIR, embeddings=embedding, allow_dangerous_deserialization=True)
+    logger.info("Loaded existing FAISS index")
+else:
+    raw_docs = UnstructuredPDFLoader(PDF_FOLDER).load()
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        length_function=len
+    )
+    chunks = splitter.split_documents(raw_docs)
+    chunks_with_ids = calculate_chunk_ids(chunks)
+    print(f"\U0001F449 Building new FAISS index with {len(chunks_with_ids)} documents")
+    vectorstore = FAISS.from_documents(chunks_with_ids, embedding)
+    vectorstore.save_local(FAISS_DB_DIR)
+    logger.info("Built and saved new FAISS index")
+
+# === Main Loop
+if __name__ == '__main__':
+    retriever = vectorstore.as_retriever(search_type="mmr", search_kwargs={"k": 20, "fetch_k": 50})
+    llm = OllamaLLM(model=LLM_MODEL, callbacks=[StreamHandler()])
+    chain_type = os.getenv('CHAIN_TYPE', 'refine')
+    qa_chain = get_chain_type(chain_type, llm, retriever)
+
+    critique_chain = critique_prompt | llm
+    reflection_chain = reflection_prompt | llm
+    reward_chain = reward_prompt | llm
+
+    print(Fore.CYAN + f"Using chain type: {chain_type}\nAsk your migration questions or type 'exit'.")
+
+    while True:
+        try:
+            q = input(Fore.CYAN + "\nYou: ")
+            if q.lower() in {'exit', 'quit'}:
+                break
+
+            retries = 0
+            max_retries = 2
+            score_threshold = 7
+            answer = ""
+            prev_answer = None
+
+            while retries <= max_retries:
+                result = qa_chain.invoke({'query': q})
+                answer = result['result']
+                print(Fore.GREEN + f"\nAnswer (Try {retries + 1}):\n{answer}")
+
+                critique = critique_chain.invoke({'answer': answer})
+                # print(Fore.YELLOW + "\nCritique:\n" + critique)
+
+                reflection = reflection_chain.invoke({'answer': answer})
+                # print(Fore.MAGENTA + "\nReflection:\n" + reflection)
+
+                score_str = reward_chain.invoke({'question': q, 'answer': answer}).strip()
+                try:
+                    score = int(score_str)
+                except ValueError:
+                    score = 0
+                print(Fore.BLUE + f"\nReward Score: {score}/10")
+
+                log_interaction_jsonl(q, answer, critique, reflection, score)
+
+                # Exit if score is good or no change in answer
+                if score >= score_threshold or answer == prev_answer:
+                    break
+
+                if "missing" in critique.lower() or "incomplete" in critique.lower():
+                    print(Fore.RED + "\nRetrying with refined context...\n")
+                    prev_answer = answer
+                    retries += 1
+                else:
+                    break  # no need to retry
+
+        except KeyboardInterrupt:
+            break
+
+
+    print(Fore.CYAN + "\nGoodbye!")
